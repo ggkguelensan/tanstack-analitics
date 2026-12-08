@@ -1,0 +1,106 @@
+{
+  "name": "tanstack-analitics",
+  "version": "0.1.0",
+  "description": "Fact-driven product analytics built purely on TanStack primitives (@tanstack/store, @tanstack/query-core, @tanstack/router-core)",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./query": {
+      "types": "./dist/query.d.ts",
+      "import": "./dist/query.js"
+    },
+    "./router": {
+      "types": "./dist/router.d.ts",
+      "import": "./dist/router.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js"
+    },
+    "./adapters/amplitude": {
+      "types": "./dist/adapters/amplitude.d.ts",
+      "import": "./dist/adapters/amplitude.js"
+    },
+    "./adapters/google": {
+      "types": "./dist/adapters/google.d.ts",
+      "import": "./dist/adapters/google.js"
+    },
+    "./adapters/google-analytics": {
+      "types": "./dist/adapters/google-analytics.d.ts",
+      "import": "./dist/adapters/google-analytics.js"
+    },
+    "./adapters/yandex": {
+      "types": "./dist/adapters/yandex.d.ts",
+      "import": "./dist/adapters/yandex.js"
+    },
+    "./adapters/posthog": {
+      "types": "./dist/adapters/posthog.d.ts",
+      "import": "./dist/adapters/posthog.js"
+    },
+    "./adapters/mixpanel": {
+      "types": "./dist/adapters/mixpanel.d.ts",
+      "import": "./dist/adapters/mixpanel.js"
+    },
+    "./adapters/webhook": {
+      "types": "./dist/adapters/webhook.d.ts",
+      "import": "./dist/adapters/webhook.js"
+    },
+    "./adapters/console": {
+      "types": "./dist/adapters/console.d.ts",
+      "import": "./dist/adapters/console.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@tanstack/query-core": "^5.104.5",
+    "@tanstack/store": "^0.11.3"
+  },
+  "peerDependencies": {
+    "@tanstack/react-router": ">=1.130.0",
+    "@tanstack/react-store": ">=0.7.0",
+    "@tanstack/router-core": ">=1.130.0",
+    "react": ">=18.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@tanstack/react-router": {
+      "optional": true
+    },
+    "@tanstack/react-store": {
+      "optional": true
+    },
+    "@tanstack/router-core": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@amplitude/analytics-browser": "^2.44.1",
+    "@tanstack/react-query": "^5.104.5",
+    "@tanstack/react-router": "^1.170.46",
+    "@tanstack/react-store": "^0.11.3",
+    "@tanstack/router-core": "^1.171.14",
+    "@testing-library/react": "^16.2.0",
+    "@types/node": "^22.15.3",
+    "@types/react": "^19.1.6",
+    "@types/react-dom": "^19.1.5",
+    "jsdom": "^27.0.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "tsup": "^8.5.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}
