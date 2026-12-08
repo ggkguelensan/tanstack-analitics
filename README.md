@@ -11,97 +11,310 @@
 
 ---
 
-## Быстрый обзор API
+## Встроенные адаптеры
 
-### 1. Конфигурация адаптеров и приложения
+Каждый адаптер — отдельный tree-shakable подмодуль весом **~0.4–1.2 KB gzip** без жёстких runtime-зависимостей от вендорских SDK:
 
-Из коробки доступны изолированные (tree-shakable) адаптеры:
-- `tanstack-analitics/adapters/amplitude` (`.track`, `.identify`, `.group`, `.revenue`)
-- `tanstack-analitics/adapters/google` (`.track`, `.ecommerce`, `.setUser`)
-- `tanstack-analitics/adapters/yandex` (`.track` / `.reachGoal`, `.hit`, `.userParams`, `.ecommerce`)
-- `tanstack-analitics/adapters/posthog` (`.track`, `.identify`, `.group`, `.reset`)
-- `tanstack-analitics/adapters/mixpanel` (`.track`, `.identify`, `.reset`)
-- `tanstack-analitics/adapters/webhook` (`.track` через `fetch` `keepalive` / `sendBeacon`)
-- `tanstack-analitics/adapters/console` (`.track` для локальной отладки и e2e)
+- `tanstack-analitics/adapters/amplitude` — `.track()`, `.identify()`, `.group()`, `.revenue()`
+- `tanstack-analitics/adapters/google` — `.track()`, `.ecommerce()` (с автосбросом `{ ecommerce: null }`), `.setUser()`
+- `tanstack-analitics/adapters/yandex` — `.track()` / `.reachGoal()`, `.hit()`, `.userParams()`, `.ecommerce()`
+- `tanstack-analitics/adapters/posthog` — `.track()`, `.identify()`, `.group()`, `.reset()`
+- `tanstack-analitics/adapters/mixpanel` — `.track()`, `.identify()`, `.reset()`
+- `tanstack-analitics/adapters/webhook` — `.track()` через `fetch(..., { keepalive: true })` или `navigator.sendBeacon`
+- `tanstack-analitics/adapters/console` — `.track()` для локальной отладки и e2e
 - `createAdapter({ id, methods, send })` — конструктор собственных адаптеров.
+
+---
+
+## Сквозной пример: Зоопарк и кормление животных (`@tanstack/store` + 2 разных SDK)
+
+Разберём, как две независимые доменные модели на `@tanstack/store` и два аналитических SDK с **разными схемами** соединяются без единого следа аналитики внутри бизнес-логики:
+
+1. **Контекстная модель (`zooZoneModel`)** хранит активный вольер и климат, где сейчас гуляет посетитель (`savanna`, `arctic`, `tropics`).
+2. **Модель-владелец факта (`feedingModel`)** отвечает за покупку лакомства и кормление животного. Когда посетитель кормит капибару или пингвина, модель публикует факт `animalFed`. Про вольер и аналитику она ничего не знает.
+3. **Одно аналитическое событие для двух SDK с отличающимися схемами**:
+   - **Amplitude** ожидает продуктовое событие `animal_fed` с плоскими `snake_case` полями (`animal_id`, `species`, `food_type`, `biome`, `portions_left`, `locale`).
+   - **Google Analytics 4** ожидает стандартное событие `spend_virtual_currency` со своей схемой (`virtual_currency_name`, `value`, `item_name`, `item_category`).
+
+### 1. Конфигурация двух адаптеров с разными схемами (`integrations/analytics.ts`)
 
 ```ts
 import { createAnalytics, type BaseAnalyticsAppContext } from 'tanstack-analitics';
 import { createAmplitudeAdapter } from 'tanstack-analitics/adapters/amplitude';
 import { createGoogleAdapter } from 'tanstack-analitics/adapters/google';
 
-export interface AppContext extends BaseAnalyticsAppContext {
-  readonly locale: 'ru' | 'kk' | 'en';
+export interface ZooAppContext extends BaseAnalyticsAppContext {
+  readonly locale: 'ru' | 'en';
 }
 
-export const amplitude = createAmplitudeAdapter<{
-  listing_viewed: { listing_id: string; sector_id: number | null; locale: string };
-}>({
-  apiKey: import.meta.env.VITE_AMPLITUDE_KEY, // лениво загрузит @amplitude/analytics-browser при первом событии
+// Схема Amplitude: плоская продуктовая аналитика зоопарка
+type AmplitudeEvents = {
+  animal_fed: {
+    animal_id: string;
+    species: 'capybara' | 'penguin' | 'giraffe';
+    food_type: string;
+    biome: 'savanna' | 'arctic' | 'tropics' | null;
+    is_indoor: boolean;
+    portions_left: number;
+    locale: string;
+  };
+};
+
+// Схема Google Analytics 4: стандартный контракт GA4 со своими именами полей
+type GoogleEvents = {
+  spend_virtual_currency: {
+    virtual_currency_name: 'zoo_tokens';
+    value: number;
+    item_name: string;
+    item_category: string;
+  };
+};
+
+export const amplitude = createAmplitudeAdapter<AmplitudeEvents>({
+  apiKey: import.meta.env.VITE_AMPLITUDE_KEY,
 });
 
-export const google = createGoogleAdapter<{
-  listing_viewed: { value: number; currency: string };
-}>({
-  measurementId: 'G-XXXXXXX',
+export const google = createGoogleAdapter<GoogleEvents>({
+  measurementId: 'G-ZOO12345',
 });
 
-export const appAnalytics = createAnalytics<AppContext>({
+export const zooAnalytics = createAnalytics<ZooAppContext>({
   adapters: [amplitude, google],
   app: { locale: 'ru' },
 });
 ```
 
-### 2. Чистая фабрика события со spread-методами `.track()` и `key`
+### 2. Соседняя доменная модель с состоянием для контекста (`features/zoo-zone/zoo-zone.model.ts`)
+
+Обычная модель на `@tanstack/store` (`defineScopedStore` создаёт изолированный `Store` на каждый `AnalyticsScope` для SSR и тестов):
 
 ```ts
-// features/listing/analytics/listing-viewed.analytics-event.ts
-export const createListingViewed = ({ payload, domain, app }: ListingViewedContext) => ({
-  // «Один раз за визит на лот и сектор» (проверяется через hashKey из @tanstack/query-core)
-  key: ['listing_viewed', app.visitId, payload.listingId, domain.sectorId],
+import { defineScopedStore, type AnalyticsScope } from 'tanstack-analitics';
+
+export type ZooBiome = 'savanna' | 'arctic' | 'tropics';
+
+export interface ZooZoneState {
+  readonly activeBiome: ZooBiome | null;
+  readonly isIndoorPavilion: boolean;
+}
+
+export const zooZoneStore = defineScopedStore<ZooZoneState>('zooZone', () => ({
+  activeBiome: null,
+  isIndoorPavilion: false,
+}));
+
+export function enterZooZone(
+  scope: AnalyticsScope<any>,
+  biome: ZooBiome,
+  isIndoorPavilion: boolean,
+) {
+  scope.getStore(zooZoneStore).setState(() => ({
+    activeBiome: biome,
+    isIndoorPavilion,
+  }));
+}
+```
+
+### 3. Модель-владелец факта (`features/feeding/feeding.model.ts`)
+
+Модель кормления не импортирует ни `zooZoneStore`, ни `amplitude`, ни `google`. Она меняет свой `@tanstack/store`, публикует факт `animalFed` с тем, что знает сама, и последней строкой активирует подключение:
+
+```ts
+import {
+  connectAnalytics,
+  createFact,
+  defineScopedStore,
+  type AnalyticsScope,
+} from 'tanstack-analitics';
+import { feedingAnalytics } from './analytics/feeding.analytics-connection';
+
+export type AnimalSpecies = 'capybara' | 'penguin' | 'giraffe';
+
+export const feedingBagStore = defineScopedStore<{ readonly portionsLeft: number }>(
+  'feedingBag',
+  () => ({ portionsLeft: 5 }),
+);
+
+export const feedingFacts = {
+  animalFed: createFact<{
+    readonly animalId: string;
+    readonly species: AnimalSpecies;
+    readonly foodType: string;
+    readonly tokenCost: number;
+    readonly portionsLeft: number;
+  }>('feeding/animalFed'),
+};
+
+export function feedAnimal(
+  scope: AnalyticsScope<any>,
+  params: {
+    readonly animalId: string;
+    readonly species: AnimalSpecies;
+    readonly foodType: string;
+    readonly tokenCost: number;
+  },
+) {
+  const bag = scope.getStore(feedingBagStore);
+  if (bag.state.portionsLeft <= 0) return;
+
+  const portionsLeft = bag.state.portionsLeft - 1;
+  bag.setState(() => ({ portionsLeft }));
+
+  // Чистый факт предметной области: только то, что знает владелец сценария
+  scope.emit(feedingFacts.animalFed, {
+    ...params,
+    portionsLeft,
+  });
+}
+
+// Единственная точка связи с аналитикой (аналитика уедет в тот же lazy-чанк, что и feeding.model.ts)
+connectAnalytics({ connection: feedingAnalytics, facts: feedingFacts });
+```
+
+### 4. Одно аналитическое событие для двух разных SDK (`features/feeding/analytics/animal-fed.analytics-event.ts`)
+
+TypeScript одновременно проверяет обе схемы: плоскую продуктовую для Amplitude и схему виртуальной валюты для GA4, при этом идентичность события (`key`) задаётся один раз:
+
+```ts
+import { amplitude, google, type ZooAppContext } from '@/integrations/analytics';
+import type { AnimalSpecies } from '../feeding.model';
+import type { ZooBiome } from '@/features/zoo-zone/zoo-zone.model';
+
+export interface AnimalFedContext {
+  readonly payload: {
+    readonly animalId: string;
+    readonly species: AnimalSpecies;
+    readonly foodType: string;
+    readonly tokenCost: number;
+    readonly portionsLeft: number;
+  };
+  readonly domain: {
+    readonly biome: ZooBiome | null;
+    readonly isIndoor: boolean;
+  };
+  readonly app: Pick<ZooAppContext, 'visitId' | 'locale'>;
+}
+
+export const createAnimalFedEvent = ({
+  payload,
+  domain,
+  app,
+}: AnimalFedContext) => ({
+  // «Один раз за визит вольера на конкретное животное» (например, первое кормление капибары Марфы за визит)
+  // Чтобы отправлять каждое кормление — просто уберите поле `key`!
+  key: ['animal_fed', app.visitId, payload.animalId],
+
+  // 1. Amplitude получает богатую продуктовую телеметрию зоопарка
   ...amplitude.track({
-    eventName: 'listing_viewed',
+    eventName: 'animal_fed',
     params: {
-      listing_id: payload.listingId,
-      sector_id: domain.sectorId,
+      animal_id: payload.animalId,
+      species: payload.species,
+      food_type: payload.foodType,
+      biome: domain.biome,
+      is_indoor: domain.isIndoor,
+      portions_left: payload.portionsLeft,
       locale: app.locale,
     },
   }),
+
+  // 2. Google Analytics 4 получает строго типизированный spend_virtual_currency
   ...google.track({
-    eventName: 'listing_viewed',
-    params: { value: payload.price, currency: 'KZT' },
+    eventName: 'spend_virtual_currency',
+    params: {
+      virtual_currency_name: 'zoo_tokens',
+      value: payload.tokenCost,
+      item_name: `${payload.species}:${payload.foodType}`,
+      item_category: domain.biome ?? 'unassigned_zone',
+    },
   }),
 });
 ```
 
-Три режима идентичности в фабрике:
-- **Без `key`** — отправляется на каждый факт (клики по CTA, отправка формы).
-- **`key: [...]`** — режим «один раз» в рамках `app.visitId` / `app.launchId` и сущностей (защищает от дублей в React `StrictMode`, `Suspense`, ремаунтах).
-- **`key: [...], value: payload.sort`** — режим «только изменения» (`A → A → B → A` отправит `A`, `B`, `A`).
-
-### 3. Связь с фактом владельца и активация в чанке владельца
+### 5. Аналитическая модель и подключение контекстной модели (`features/feeding/analytics/`)
 
 ```ts
-// features/listing/listing.model.ts
-import { connectAnalytics, createFact, defineScopedStore } from 'tanstack-analitics';
-import { listingAnalytics } from './analytics/listing.analytics-connection';
+// features/feeding/analytics/feeding-analytics.model.ts
+import {
+  fromStore,
+  type AnalyticsModelRuntime,
+  type Fact,
+  type ScopedStore,
+} from 'tanstack-analitics';
+import type { ZooAppContext } from '@/integrations/analytics';
+import type { ZooZoneState } from '@/features/zoo-zone/zoo-zone.model';
+import type { AnimalSpecies } from '../feeding.model';
+import { createAnimalFedEvent } from './animal-fed.analytics-event';
 
-export const sectorStore = defineScopedStore('sector', () => ({ sectorId: null as number | null }));
+export interface FeedingAnalyticsFacts {
+  readonly animalFed: Fact<{
+    readonly animalId: string;
+    readonly species: AnimalSpecies;
+    readonly foodType: string;
+    readonly tokenCost: number;
+    readonly portionsLeft: number;
+  }>;
+}
 
-export const listingFacts = {
-  listingViewed: createFact<{ listingId: string; price: number }>('listing/viewed'),
+export const createFeedingAnalyticsModel = (deps: {
+  readonly facts: FeedingAnalyticsFacts;
+  readonly zooZone: ScopedStore<ZooZoneState>;
+  readonly runtime: AnalyticsModelRuntime<ZooAppContext>;
+}) => {
+  deps.runtime.track({
+    fact: deps.facts.animalFed,
+    // Синхронно читаем состояние соседней модели вольера в момент факта кормления:
+    domain: {
+      biome: fromStore(deps.zooZone, (s) => s.activeBiome),
+      isIndoor: fromStore(deps.zooZone, (s) => s.isIndoorPavilion),
+    },
+    create: createAnimalFedEvent,
+  });
 };
-
-// Последняя инструкция модуля владельца — аналитика грузится только с этим чанком!
-connectAnalytics({ connection: listingAnalytics, facts: listingFacts });
 ```
 
-### 4. Подключение в TanStack Start (`getRouter()`)
+```ts
+// features/feeding/analytics/feeding.analytics-connection.ts
+import { defineAnalyticsConnection } from 'tanstack-analitics';
+import type { ZooAppContext } from '@/integrations/analytics';
+import { zooZoneStore } from '@/features/zoo-zone/zoo-zone.model';
+import {
+  createFeedingAnalyticsModel,
+  type FeedingAnalyticsFacts,
+} from './feeding-analytics.model';
+
+export const feedingAnalytics = defineAnalyticsConnection<
+  FeedingAnalyticsFacts,
+  ZooAppContext
+>({
+  name: 'feeding',
+  subscribe: (facts, runtime) =>
+    createFeedingAnalyticsModel({
+      facts,
+      zooZone: zooZoneStore, // подключаем контекстную модель вольера для ctx.domain
+      runtime,
+    }),
+});
+```
+
+---
+
+## Режимы идентичности события (`key` и `value`)
+
+Проверяются детерминированным `hashKey` из `@tanstack/query-core` внутри ограниченного LRU-реестра `AnalyticsScope`:
+
+1. **Без `key` («каждый факт»)** — отправляется при каждом срабатывании факта (клики по промо-кнопкам, каждое брошенное яблоко).
+2. **Только `key: [...]` («один раз»)** — отправляется один раз для комбинации области (`app.visitId` или `app.launchId`) и идентификаторов сущностей (`animalId`, `biome`). Защищает от дублей в React `StrictMode`, `Suspense` и ремаунтах.
+3. **`key: [...]` + `value` («только изменения»)** — например, `key: ['diet_filter_changed', app.visitId], value: payload.diet`: переключения `herbivore → herbivore → carnivore → herbivore` отправят ровно 3 события (`herbivore`, `carnivore`, `herbivore`), подавив повторный клик `herbivore → herbivore`.
+
+---
+
+## Подключение в TanStack Start (`getRouter()`)
 
 ```tsx
 export function getRouter() {
   const queryClient = new QueryClient();
-  const analyticsScope = appAnalytics.createScope({ queryClient });
+  const analyticsScope = zooAnalytics.createScope({ queryClient });
   bindQueryClientAnalytics(queryClient, analyticsScope);
 
   const router = createRouter({
@@ -114,6 +327,7 @@ export function getRouter() {
 
   setupRouterSsrQueryIntegration({ router, queryClient });
   if (!router.isServer) {
+    // Обновляет app.visitId при смене pathname в router.subscribe('onLoad') до рендера экрана
     connectRouterAnalytics(router, analyticsScope);
   }
   return router;
